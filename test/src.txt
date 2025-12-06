@@ -1,0 +1,186 @@
+/*****************************************************************************************
+ *  File     : Virgo_Main.ino
+ *  Project  : Hestia SDK / Virgo IoT
+ *
+ *  Summary:
+ *  --------
+ *  Main entry point for Virgo devices using the Hestia SDK.
+ *
+ *  Responsibilities:
+ *    • Initialize hardware and watchdog
+ *    • Initialize Hestia Core (NVS, registry, entity system)
+ *    • Start network stack (WiFi + MQTT through HestiaNetSDK)
+ *    • Manage communication activation sequence
+ *    • Provide a clean main loop separating:
+ *         - Communication supervision (CoreComm)
+ *         - System maintenance (CoreLoop)
+ *
+ *  Notes:
+ *    - Keep this file minimal. All logic belongs to module files.
+ *    - Avoid adding features here: orchestrate only.
+ *****************************************************************************************/
+
+#include "HestiaCore.h"
+#include "HestiaTools.h"
+#include "HestiaConfig.h"
+#include "HestiaConfigSchema.h"
+
+#define PIN_LED 15
+
+void HAInit() {
+  // 1. Core intialisation
+  HestiaCore::InitValueNVS();
+  Serial.println("InitValueNVS finish");
+  HA_iotHeartbeat->write("TICK");
+  delay(100);   // On s'assure que l'automatisation HA Watchdog de l'appareil s'est exécuté et a placé les contrôles de l'affichage "online"
+    HestiaCore::logBook((String)"Redémarrage... ");
+    HestiaCore::logBook((String)"Model : " + MODEL + " " + VERSION_PROG);
+    HestiaCore::logBook((String)"Build : " + __DATE__ + __TIME__);
+
+    // Network State log section
+    HestiaCore::logBook((String)"[*] Network information for " + WiFi.SSID());
+    HestiaCore::logBook((String)"[+] RSSI : " + WiFi.RSSI() + " dB");
+    HestiaCore::logBook((String)"[+]mDNS ✓ Host registered: " + MQTT_BROKER_ID + ".local");
+    HestiaCore::logBook((String)"[+]ip address: " +  WiFi.localIP());
+    HestiaCore::logBook((String)"[+]MAC address: " + WiFi.BSSIDstr().c_str());
+
+    HA_SW_version->write ((String) MODEL + " " + VERSION_PROG);
+    HA_ip->write((String)WiFi.SSID() + " @ " + WiFi.RSSI() + " dB");
+
+  // 2. Section utilisateur : mesure des valeurs réelles
+  Serial.println(F("=== [HAInit] Initialisation spécifique utilisateur ==="));
+
+  // Exemple avec les nouvelles macros
+  // auto* ph = HA("sensor_ph");
+  // if (ph) ph->write(lireCapteurPH());
+  // auto* temp = HA("sensor_temp");
+  // if (temp) temp->write(lireTempEau());
+
+  Serial.println(F("=== [HAInit] Terminé ==="));
+}
+
+/*****************************************************************************************
+ *  setup()
+ *  ------
+ *  Perform full system initialization.
+ *****************************************************************************************/
+void setup()
+{
+
+  Serial.begin(115200);
+  delay(2000);
+  Serial.println("Begin...");
+
+  // 1) load metadata
+  HestiaConfig::initSchemaIfNeeded();
+  HestiaConfig::debugDumpSchema();
+
+  // 2) test NVS load
+  bool any = HestiaConfig::loadFromNVS();
+  Serial.print(F("[TEST] loadFromNVS returned: "));
+  Serial.println(any ? F("true") : F("false"));
+
+  // 3) apply fallback config.h
+  HestiaConfig::loadFromConfigH();
+
+  // 4) dump results
+  for (auto &p : HestiaConfig::allParams())
+  {
+    Serial.print("[VAL] ");
+    Serial.print(p.meta.key);
+    Serial.print(" = '");
+    Serial.print(p.value);
+    Serial.println("'");
+  }
+
+  String rep;
+  bool ok = HestiaConfig::validateAll(rep);
+  Serial.println(ok ? "VALID" : "INVALID");
+  Serial.println(rep);
+
+  bool bad = HestiaConfig::loadBAD();
+  Serial.print("[TEST] loadBAD = ");
+  Serial.println(bad ? "BAD (provisionning)" : "OK (boot normal)");
+
+  
+    // --- Core initialization ---------------------------------------------------
+    // Initializes hardware, NVS, registry and bridge entities.
+    // Loads persisted values and prepares the system state before network setup.
+    HestiaCore::InitCore();
+    HestiaCore::InitValueNVS();
+
+    // --- System entities: silent mode -----------------------------------------
+    // Heartbeat and IP status are diagnostic-only entities; they must not
+    // generate logBook entries. Their MQTT publications remain active.
+    HA_iotHeartbeat->setLogWrites(false);
+    HA_ip->setLogWrites(false);
+
+    // User code here.
+    //   Initialization of inputs/outputs
+    //   Initialization of peripheral hardware connected to the ESP microcontroller
+    //   NVS-stored values can be accessed using the HAIoTBridge instances
+    pinMode (PIN_LED, OUTPUT);
+  
+}
+
+/*****************************************************************************************
+ *  loop()
+ *  ------
+ *  Divided into two conceptual layers:
+ *
+ *    1) CoreComm:
+ *        Handle all network/messaging flow:
+ *          • WiFi/MQTT guard loops
+ *          • MQTT message reception
+ *          • Activation sequence detection
+ *          • HA Discovery post-connection
+ *
+ *    2) CoreLoop:
+ *        Non-network maintenance:
+ *          • Watchdog feed
+ *          • Heartbeat emission
+ *          • Periodic internal tasks
+ *****************************************************************************************/
+void loop()
+{
+
+  
+    // 1️⃣ Core communication state machine
+    //    Handles WiFi/MQTT transitions, flush sequences, reconnection
+    HestiaCore::CoreComm();
+
+    // 2️⃣ Yield CPU to FreeRTOS (prevents 100% CPU burn without blocking timing)
+    vTaskDelay(1);
+
+    // 3️⃣ Transition: communication has just become ACTIVE
+    //    Detection triggered when WiFi + MQTT sequences complete
+    if (HestiaCore::newSeqComm()) {
+        Serial.println("Communication state transitioned to ACTIVE");
+        HAInit();   // Send initial values (InitValue)
+    }
+
+    // 4️⃣ OTA trigger (example — user must implement OTA_Update)
+    if (HestiaCore::commOK() && HA_OTA_Update->readBool()) {
+        // OTA_Update();
+    }
+
+    // 5️⃣ Visual indicator: flash onboard LED when communication is active
+    if (HestiaCore::commOK() && HestiaTools::Tempo("ledLoop", 500, "rearmable")) {
+        static bool ledState = false;
+        ledState = !ledState;
+        digitalWrite(PIN_LED, ledState);
+    }
+
+    // 6️⃣ Heartbeat → published to HA / Hestia SDK
+    if (HestiaTools::Tempo("heartbeat", IOT_ALIVE_MS, "rearmable")) {
+        HA_iotHeartbeat->write("TICK");
+    }
+
+    // 7️⃣ Send network info every 2 minutes (RSSI + SSID)
+    if (HestiaTools::Tempo("RefreshHA", 120000, "rearmable")) {
+        HA_ip->write((String)WiFi.SSID() + " @ " + WiFi.RSSI() + " dB");
+    }
+
+    // 8️⃣ Nothing else to do — all the work is event-driven through CoreComm
+    
+}
